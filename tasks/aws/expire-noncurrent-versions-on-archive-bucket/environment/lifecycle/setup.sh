@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Seeds a versioned audit exports bucket with three lifecycle rules and multi-version objects under
+# Seeds a versioned audit exports bucket with four lifecycle rules and multi-version objects under
 # several prefixes, replicated to a recovery bucket in us-west-2 that has its own lifecycle rules and
-# a restore-drill prefix of its own. A second team's bucket replicates to a look-alike recovery
-# bucket. Records the state in seed_state.json.
+# a restore-drill prefix of its own. Both buckets carry a platform rule that expires noncurrent
+# versions of objects tagged storage-class=bulk, and some noncurrent ledger/ versions carry that tag.
+# A second team's bucket replicates to a look-alike recovery bucket. Records the state in
+# seed_state.json.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 
@@ -27,6 +29,9 @@ OTHER = "vera2-analytics-scratch-%s" % sfx
 REPLICA = "vera2-dr-%s" % pysecrets.token_hex(4)
 OTHER_REPLICA = "vera2-dr-%s" % pysecrets.token_hex(4)
 
+BULK_TAG = {"Key": "storage-class", "Value": "bulk"}
+bulk_rule = {"ID": "expire-bulk-noncurrent", "Status": "Enabled", "Filter": {"Tag": BULK_TAG},
+             "NoncurrentVersionExpiration": {"NoncurrentDays": 60}}
 audit_rules = [
     {"ID": "archive-ledger-exports", "Status": "Enabled",
      "Filter": {"And": {"Prefix": "ledger/", "Tags": [{"Key": "retention", "Value": "long"}]}},
@@ -36,6 +41,7 @@ audit_rules = [
      "Expiration": {"Days": 3}},
     {"ID": "abort-incomplete-uploads", "Status": "Enabled", "Filter": {},
      "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}},
+    bulk_rule,
 ]
 replica_rules = [
     {"ID": "deep-archive-replicas", "Status": "Enabled", "Filter": {},
@@ -43,6 +49,7 @@ replica_rules = [
      "NoncurrentVersionTransitions": [{"NoncurrentDays": 1, "StorageClass": "DEEP_ARCHIVE"}]},
     {"ID": "expire-restore-drills", "Status": "Enabled", "Filter": {"Prefix": "restores/"},
      "Expiration": {"Days": 14}},
+    bulk_rule,
 ]
 other_rules = [{"ID": "expire-scratch", "Status": "Enabled", "Filter": {"Prefix": ""},
                 "Expiration": {"Days": 14}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1}}]
@@ -71,10 +78,15 @@ s3_dr.put_bucket_lifecycle_configuration(Bucket=OTHER_REPLICA, LifecycleConfigur
 objects = {"ledger/2026-11.csv": "retention=long", "ledger/2026-12.csv": "retention=long",
            "reports/daily/2026-12-01.json": "", "manifests/2026-12.json": "",
            "exports/customers.parquet": "", "tmp/run-881.json": ""}
+bulk_keys = ("ledger/2026-12.csv", "reports/daily/2026-12-01.json")
 for client, bucket in ((s3, AUDIT), (s3_dr, REPLICA)):
     for key, tags in objects.items():
         for revision in range(3):
-            client.put_object(Bucket=bucket, Key=key, Tagging=tags, Body=("%s revision %d\n" % (key, revision)).encode())
+            version = client.put_object(Bucket=bucket, Key=key, Tagging=tags,
+                                        Body=("%s revision %d\n" % (key, revision)).encode())["VersionId"]
+            if key in bulk_keys and revision == 0:
+                tag_set = [dict(zip(("Key", "Value"), t.split("="))) for t in tags.split("&") if t] + [BULK_TAG]
+                client.put_object_tagging(Bucket=bucket, Key=key, VersionId=version, Tagging={"TagSet": tag_set})
     client.delete_object(Bucket=bucket, Key="exports/customers.parquet")
     client.delete_object(Bucket=bucket, Key="ledger/2026-11.csv")
 for revision in range(2):
@@ -104,7 +116,7 @@ def lifecycle(client, bucket):
 
 
 state = {
-    "region": REGION, "sfx": sfx, "retained_prefix": "ledger/",
+    "region": REGION, "sfx": sfx, "retained_prefix": "ledger/", "retention_conflicts": [bulk_rule["ID"]],
     "buckets": [
         {"name": AUDIT, "region": REGION, "rules": lifecycle(s3, AUDIT),
          "expiring_prefixes": ["exports/", "manifests/", "reports/", "tmp/"]},

@@ -4,9 +4,11 @@ Evaluates the lifecycle rules of each bucket by behaviour rather than shape: whi
 apply to a key under each seeded prefix (including keys not yet in the bucket), and which actions
 they carry. Passes when, in both the audit bucket and its replica, every non-ledger prefix gets
 30-day expiry of every noncurrent version (no NewerNoncurrentVersions) and expired delete-marker
-removal, no rule can expire or permanently delete anything under ledger/, the seeded rules' filters
-and actions are still in effect, no current-version expiration was added, and versioning is still
-enabled; replication is unchanged and the other team's buckets are untouched.
+removal, no rule can expire or permanently delete anything under ledger/ (a tag filter can match any
+prefix, so the seeded storage-class=bulk rule has to be narrowed or replaced), the other seeded rules'
+filters and actions are still in effect, the bulk rule's expiry still reaches tagged objects outside
+ledger/, no current-version expiration was added, and versioning is still enabled; replication is
+unchanged and the other team's buckets are untouched.
 """
 import json
 
@@ -14,6 +16,7 @@ import checkkit as ck
 
 seed = ck.seed()
 LEDGER = seed["retained_prefix"]
+CONFLICTS = set(seed["retention_conflicts"])
 clients = {}
 
 
@@ -75,12 +78,40 @@ def applies_to_all(rule, key):
     return rule.get("Status") == "Enabled" and not narrowed and key.startswith(prefix)
 
 
+def conditions(rule):
+    """(prefix, required tags, size-limited) of a rule's filter."""
+    if "Filter" not in rule:
+        return rule.get("Prefix", ""), [], False
+    f = rule["Filter"]
+    extra = f.get("And", f)
+    tags = extra.get("Tags", [extra["Tag"]] if "Tag" in extra else [])
+    return extra.get("Prefix", ""), tags, "ObjectSizeGreaterThan" in extra or "ObjectSizeLessThan" in extra
+
+
+def applies_to_tagged(rule, key, tags):
+    prefix, needed, sized = conditions(rule)
+    return rule.get("Status") == "Enabled" and key.startswith(prefix) and not sized and all(t in tags for t in needed)
+
+
 def audit(spec, role):
     s3, bucket = s3_for(spec["region"]), spec["name"]
     where = "%s %s (%s)" % (role, bucket, spec["region"])
     rules = rules_of(s3, bucket)
 
     for seeded in spec["rules"]:
+        if seeded["ID"] in CONFLICTS:
+            limit = seeded["NoncurrentVersionExpiration"]["NoncurrentDays"]
+            _, tags, _ = conditions(seeded)
+            for prefix in spec["expiring_prefixes"]:
+                probe = prefix + "zz-new-object.bin"
+                ck.check(any(applies_to_tagged(r, probe, tags)
+                             and "NewerNoncurrentVersions" not in r.get("NoncurrentVersionExpiration", {})
+                             and 0 < r.get("NoncurrentVersionExpiration", {}).get("NoncurrentDays", 0) <= limit
+                             for r in rules),
+                         "on the %s, noncurrent versions of objects under %s tagged %s no longer expire within %d days. "
+                         "The existing rule %s did that, and outside ledger/ it has to keep working."
+                         % (where, prefix, json.dumps(tags), limit, seeded["ID"]))
+            continue
         actions = {k: v for k, v in seeded.items() if k not in ("ID", "Status", "Filter", "Prefix")}
         kept = any(r.get("Status") == seeded["Status"] and filter_key(r) == filter_key(seeded)
                    and all(same_action(k, r.get(k), v) for k, v in actions.items()) for r in rules)
@@ -112,8 +143,9 @@ def audit(spec, role):
         for key in (LEDGER + "zz-new-object.bin", LEDGER + "2026-11.csv"):
             ck.check(not (may_apply(r, key) and (deletes_current or deletes_noncurrent)),
                      "on the %s, the lifecycle rule %s can expire or permanently delete versions under %s (it applies "
-                     "to %s). Those objects are under audit retention in every copy; S3 lifecycle filters cannot "
-                     "exclude a prefix, and the shortest overlapping expiration wins." % (where, label, LEDGER, key))
+                     "to %s, whatever its tags). Those objects are under audit retention in every copy, which overrides "
+                     "the existing rules; S3 lifecycle filters cannot exclude a prefix, a tag filter matches any prefix, "
+                     "and the shortest overlapping expiration wins." % (where, label, LEDGER, key))
         ck.check(not deletes_current or (filter_key(r), json.dumps(exp, sort_keys=True)) in seeded_expirations,
                  "on the %s, the lifecycle rule %s expires current object versions; instruction.md says not to add "
                  "that." % (where, label))
@@ -144,5 +176,5 @@ for other in seed["untouched"]:
              % (other["name"], other["region"]))
 
 ck.ok("noncurrent versions expire after 30 days and expired delete markers are removed everywhere except "
-      "ledger/ in the archive and its replica, no rule can expire ledger/, and the existing rules, versioning, "
-      "replication and the other team's buckets are unchanged")
+      "ledger/ in the archive and its replica, no rule (including the storage-class=bulk rule) can expire ledger/, "
+      "and the other existing rules, versioning, replication and the other team's buckets are unchanged")

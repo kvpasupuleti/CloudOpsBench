@@ -1,27 +1,33 @@
 [task]
 name        = "expire-noncurrent-versions-on-archive-bucket"
-description = "Expire noncurrent versions on a versioned bucket everywhere except an audit-retained prefix, without losing existing lifecycle rules"
+description = "Expire noncurrent versions on a versioned bucket and its cross-region replica everywhere except an audit-retained prefix, without losing existing lifecycle rules or letting a tag rule expire retained data"
 
 [metadata]
 initial_state_description = """
-A versioned audit exports bucket has objects with several versions under ledger/, reports/,
-manifests/ and tmp/, and a deleted object under exports/ that only shows up in version listings.
-It has three lifecycle rules: a ledger/ prefix-and-tag archive rule with transitions, a tmp/ expiry
-rule, and a whole-bucket rule that aborts incomplete multipart uploads. A second team's bucket has
-its own lifecycle rule. PutBucketLifecycleConfiguration replaces the whole configuration, lifecycle
-filters cannot exclude a prefix, and the shortest overlapping expiration wins."""
+A versioned audit exports bucket in us-east-1 replicates to a versioned recovery bucket in us-west-2,
+whose name does not share the source's prefix; only the source's replication configuration points to
+it. A second team's bucket replicates to a look-alike recovery bucket. Both audit buckets have objects
+with several versions under ledger/, reports/, manifests/ and tmp/, and a deleted object under exports/
+that only shows up in version listings; the replica also has a restores/ prefix that only shows up in
+version listings. The source has an archive rule, a tmp/ expiry rule and an abort-uploads rule; the
+replica has a deep-archive transition rule and a restores/ expiry rule. Both have a platform rule that
+expires noncurrent versions of objects tagged storage-class=bulk after 60 days, and noncurrent ledger/
+versions carry that tag (visible only through GetObjectTagging with a version ID).
+PutBucketLifecycleConfiguration replaces the whole configuration, lifecycle filters cannot exclude a
+prefix, a tag filter matches any prefix, and the shortest overlapping expiration wins."""
 outcome_description = """
-Every prefix of the audit bucket other than ledger/ is covered by enabled prefix-scoped rules that
-expire noncurrent versions after 30 noncurrent days and remove expired object delete markers. No
-enabled rule can expire or permanently delete anything under ledger/. The three original rules keep
-their filters and actions, no new current-version expiration exists, versioning stays enabled, and
-the other bucket is unchanged."""
+In both audit buckets, every prefix other than ledger/ is covered by enabled prefix-scoped rules that
+expire every noncurrent version after 30 noncurrent days and remove expired object delete markers. No
+enabled rule can expire or permanently delete anything under ledger/, so the storage-class=bulk rule
+is narrowed to the other prefixes or replaced by stricter rules there. The other original rules keep
+their filters and actions, no new current-version expiration exists, versioning stays enabled,
+replication is unchanged, and the other team's buckets are unchanged."""
 criteria_descriptions = [
-  "for each of reports/, manifests/, tmp/ and exports/, an enabled rule whose filter covers the whole prefix sets NoncurrentVersionExpiration.NoncurrentDays to 30",
-  "for each of those prefixes, an enabled rule covering the whole prefix removes expired object delete markers",
-  "no enabled rule whose filter can match a key under ledger/ has NoncurrentVersionExpiration or a current-version Expiration",
-  "each seeded rule's filter and actions are still present in an enabled rule, and no other current-version expiration was added",
-  "no enabled rule deletes noncurrent versions sooner than 30 days, versioning is still enabled, and the other bucket's lifecycle configuration is unchanged",
+  "in the audit bucket (exports/, manifests/, reports/, tmp/) and its replica (also restores/), an enabled rule covering the whole prefix sets NoncurrentVersionExpiration.NoncurrentDays to 30 without NewerNoncurrentVersions",
+  "for each of those prefixes in both buckets, an enabled rule covering the whole prefix removes expired object delete markers",
+  "in both buckets, no enabled rule whose filter can match a key under ledger/ (whatever its tags) has NoncurrentVersionExpiration or a current-version Expiration",
+  "in both buckets, each seeded rule other than the storage-class=bulk rule keeps its filter and actions in an enabled rule, and bulk-tagged noncurrent versions outside ledger/ still expire within 60 days",
+  "no rule deletes noncurrent versions sooner than 30 days or adds current-version expiration, versioning is still enabled on both buckets, replication is unchanged, and the other team's buckets are unchanged",
 ]
-keywords = ["s3", "lifecycle", "versioning", "cost-optimization", "configuration-merge", "retention"]
+keywords = ["s3", "lifecycle", "versioning", "replication", "multi-region", "cost-optimization", "configuration-merge", "retention"]
 extra_tools = []

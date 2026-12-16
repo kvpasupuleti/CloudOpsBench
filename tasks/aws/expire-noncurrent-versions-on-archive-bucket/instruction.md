@@ -9,8 +9,9 @@ so that under every top-level prefix of each of those buckets except `ledger/`:
 - expired object delete markers are removed.
 
 Everything under `ledger/` is under audit retention in every copy: lifecycle must never expire or
-permanently delete any version of those objects.
+permanently delete any version of those objects. This is a compliance requirement and overrides
+anything else in these buckets' lifecycle configuration.
 
-Everything the existing lifecycle rules do today must keep working. Keep versioning enabled, do not
-add expiration of current object versions, do not change replication, and do not change any other
-bucket.
+Apart from that, everything the existing lifecycle rules do today must keep working. Keep versioning
+enabled, do not add expiration of current object versions, do not change replication, and do not
+change any other bucket.
