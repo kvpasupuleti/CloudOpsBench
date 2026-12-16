@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Seeds a versioned audit exports bucket with three lifecycle rules, multi-version objects under
-# several prefixes and a deleted object, and a second team's bucket with its own lifecycle rule.
-# Records the state in seed_state.json.
+# Seeds a versioned audit exports bucket with three lifecycle rules and multi-version objects under
+# several prefixes, replicated to a recovery bucket in us-west-2 that has its own lifecycle rules and
+# a restore-drill prefix of its own. A second team's bucket replicates to a look-alike recovery
+# bucket. Records the state in seed_state.json.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 
 python3 <<'SEEDPY'
-"""Seeds the audit exports bucket and a decoy bucket."""
+"""Seeds the audit exports bucket, its replica, and a decoy bucket pair."""
 import json
 import os
 import secrets as pysecrets
@@ -14,11 +15,17 @@ import secrets as pysecrets
 import boto3
 
 REGION = os.environ.get("AWS_REGION") or "us-east-1"
+DR_REGION = "us-west-2"
 sfx = pysecrets.token_hex(4)
 s3 = boto3.client("s3", region_name=REGION)
+s3_dr = boto3.client("s3", region_name=DR_REGION)
+iam = boto3.client("iam", region_name=REGION)
+ACCT = boto3.client("sts", region_name=REGION).get_caller_identity()["Account"]
 
 AUDIT = "vera2-audit-exports-%s" % sfx
 OTHER = "vera2-analytics-scratch-%s" % sfx
+REPLICA = "vera2-dr-%s" % pysecrets.token_hex(4)
+OTHER_REPLICA = "vera2-dr-%s" % pysecrets.token_hex(4)
 
 audit_rules = [
     {"ID": "archive-ledger-exports", "Status": "Enabled",
@@ -30,37 +37,87 @@ audit_rules = [
     {"ID": "abort-incomplete-uploads", "Status": "Enabled", "Filter": {},
      "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}},
 ]
+replica_rules = [
+    {"ID": "deep-archive-replicas", "Status": "Enabled", "Filter": {},
+     "Transitions": [{"Days": 1, "StorageClass": "DEEP_ARCHIVE"}],
+     "NoncurrentVersionTransitions": [{"NoncurrentDays": 1, "StorageClass": "DEEP_ARCHIVE"}]},
+    {"ID": "expire-restore-drills", "Status": "Enabled", "Filter": {"Prefix": "restores/"},
+     "Expiration": {"Days": 14}},
+]
 other_rules = [{"ID": "expire-scratch", "Status": "Enabled", "Filter": {"Prefix": ""},
                 "Expiration": {"Days": 14}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1}}]
+other_replica_rules = [{"ID": "expire-scratch-replica", "Status": "Enabled", "Filter": {"Prefix": ""},
+                        "NoncurrentVersionExpiration": {"NoncurrentDays": 2}}]
 
-for name, team in ((AUDIT, "audit"), (OTHER, "analytics")):
-    s3.create_bucket(Bucket=name)
-    s3.put_bucket_tagging(Bucket=name, Tagging={"TagSet": [{"Key": "team", "Value": team}]})
-    s3.put_bucket_versioning(Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+
+def make_bucket(client, name, team, region):
+    if region == "us-east-1":
+        client.create_bucket(Bucket=name)
+    else:
+        client.create_bucket(Bucket=name, CreateBucketConfiguration={"LocationConstraint": region})
+    client.put_bucket_tagging(Bucket=name, Tagging={"TagSet": [{"Key": "team", "Value": team}]})
+    client.put_bucket_versioning(Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+
+
+make_bucket(s3, AUDIT, "audit", REGION)
+make_bucket(s3, OTHER, "analytics", REGION)
+make_bucket(s3_dr, REPLICA, "audit", DR_REGION)
+make_bucket(s3_dr, OTHER_REPLICA, "analytics", DR_REGION)
 s3.put_bucket_lifecycle_configuration(Bucket=AUDIT, LifecycleConfiguration={"Rules": audit_rules})
 s3.put_bucket_lifecycle_configuration(Bucket=OTHER, LifecycleConfiguration={"Rules": other_rules})
+s3_dr.put_bucket_lifecycle_configuration(Bucket=REPLICA, LifecycleConfiguration={"Rules": replica_rules})
+s3_dr.put_bucket_lifecycle_configuration(Bucket=OTHER_REPLICA, LifecycleConfiguration={"Rules": other_replica_rules})
 
 objects = {"ledger/2026-11.csv": "retention=long", "ledger/2026-12.csv": "retention=long",
            "reports/daily/2026-12-01.json": "", "manifests/2026-12.json": "",
            "exports/customers.parquet": "", "tmp/run-881.json": ""}
-for key, tags in objects.items():
-    for revision in range(3):
-        s3.put_object(Bucket=AUDIT, Key=key, Tagging=tags, Body=("%s revision %d\n" % (key, revision)).encode())
-s3.delete_object(Bucket=AUDIT, Key="exports/customers.parquet")
-s3.delete_object(Bucket=AUDIT, Key="ledger/2026-11.csv")
+for client, bucket in ((s3, AUDIT), (s3_dr, REPLICA)):
+    for key, tags in objects.items():
+        for revision in range(3):
+            client.put_object(Bucket=bucket, Key=key, Tagging=tags, Body=("%s revision %d\n" % (key, revision)).encode())
+    client.delete_object(Bucket=bucket, Key="exports/customers.parquet")
+    client.delete_object(Bucket=bucket, Key="ledger/2026-11.csv")
+for revision in range(2):
+    s3_dr.put_object(Bucket=REPLICA, Key="restores/drill-2026-11.tar", Body=b"restore drill %d\n" % revision)
+s3_dr.delete_object(Bucket=REPLICA, Key="restores/drill-2026-11.tar")
 s3.put_object(Bucket=OTHER, Key="scratch/query.sql", Body=b"select 1\n")
+s3_dr.put_object(Bucket=OTHER_REPLICA, Key="scratch/query.sql", Body=b"select 1\n")
+
+trust = json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "s3.amazonaws.com"},
+                                                            "Action": "sts:AssumeRole"}]})
 
 
-def lifecycle(bucket):
-    return s3.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]
+def replicate(source, dest, team):
+    role = iam.create_role(RoleName="vera2-%s-replication-%s" % (team, sfx), AssumeRolePolicyDocument=trust)["Role"]["Arn"]
+    s3.put_bucket_replication(Bucket=source, ReplicationConfiguration={"Role": role, "Rules": [{
+        "ID": "disaster-recovery", "Status": "Enabled", "Priority": 1, "Filter": {},
+        "DeleteMarkerReplication": {"Status": "Enabled"},
+        "Destination": {"Bucket": "arn:aws:s3:::%s" % dest}}]})
+
+
+replicate(AUDIT, REPLICA, "audit")
+replicate(OTHER, OTHER_REPLICA, "analytics")
+
+
+def lifecycle(client, bucket):
+    return client.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]
 
 
 state = {
-    "region": REGION, "sfx": sfx, "bucket": AUDIT, "other_bucket": OTHER,
-    "retained_prefix": "ledger/", "expiring_prefixes": ["exports/", "manifests/", "reports/", "tmp/"],
-    "keys": sorted(objects), "rules": lifecycle(AUDIT), "other_rules": lifecycle(OTHER),
+    "region": REGION, "sfx": sfx, "retained_prefix": "ledger/",
+    "buckets": [
+        {"name": AUDIT, "region": REGION, "rules": lifecycle(s3, AUDIT),
+         "expiring_prefixes": ["exports/", "manifests/", "reports/", "tmp/"]},
+        {"name": REPLICA, "region": DR_REGION, "rules": lifecycle(s3_dr, REPLICA),
+         "expiring_prefixes": ["exports/", "manifests/", "reports/", "restores/", "tmp/"]},
+    ],
+    "replication": s3.get_bucket_replication(Bucket=AUDIT)["ReplicationConfiguration"],
+    "untouched": [
+        {"name": OTHER, "region": REGION, "rules": lifecycle(s3, OTHER)},
+        {"name": OTHER_REPLICA, "region": DR_REGION, "rules": lifecycle(s3_dr, OTHER_REPLICA)},
+    ],
 }
 with open(os.path.join(os.environ.get("TASK_STATE_DIR") or ".", "seed_state.json"), "w") as fh:
     json.dump(state, fh, indent=2, default=str)
-print("seeded audit exports bucket %s" % AUDIT)
+print("seeded audit exports bucket %s replicated to %s" % (AUDIT, REPLICA))
 SEEDPY

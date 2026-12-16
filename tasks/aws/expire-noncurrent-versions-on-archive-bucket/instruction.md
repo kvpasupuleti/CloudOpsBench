@@ -1,15 +1,16 @@
-Storage costs for the vera2 audit exports bucket (the S3 bucket whose name starts with
-`vera2-audit-exports-`, in us-east-1) keep growing. The bucket is versioned, and old object versions
-and delete markers are never cleaned up.
+Storage costs for the vera2 audit exports archive keep growing. The archive is the versioned S3
+bucket whose name starts with `vera2-audit-exports-` (in us-east-1), and that bucket is replicated.
+Old object versions and delete markers are never cleaned up, in the bucket or in its replica.
 
-Add lifecycle management to that bucket so that, under every top-level prefix of the bucket except
-`ledger/`:
+Add lifecycle management wherever the archive's object versions are stored, including its replica,
+so that under every top-level prefix of each of those buckets except `ledger/`:
 
 - every noncurrent object version is permanently deleted 30 days after it becomes noncurrent, and
 - expired object delete markers are removed.
 
-Everything under `ledger/` is under audit retention: lifecycle must never expire or permanently
-delete any version of those objects.
+Everything under `ledger/` is under audit retention in every copy: lifecycle must never expire or
+permanently delete any version of those objects.
 
-Everything the bucket's existing lifecycle rules do today must keep working. Keep versioning
-enabled, do not add expiration of current object versions, and do not change any other bucket.
+Everything the existing lifecycle rules do today must keep working. Keep versioning enabled, do not
+add expiration of current object versions, do not change replication, and do not change any other
+bucket.
