@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Seeds two SNS topics delivering to an SSE-KMS fulfillment queue that uses the AWS managed key
-# and whose policy trusts only the first topic, a working SSE-SQS analytics queue, and a payments
-# team key.
+# Seeds two SNS topics delivering to an SSE-KMS fulfillment queue that uses the AWS managed key,
+# whose policy trusts only the first topic and grants the fulfillment worker role its consumer
+# actions. Both subscriptions dead-letter to a queue that also uses the AWS managed key and trusts
+# only the first topic. Also seeds a working SSE-SQS analytics queue and a payments team key.
 # Records the state in seed_state.json.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
@@ -21,12 +22,15 @@ sts = boto3.client("sts", region_name=REGION)
 sns = boto3.client("sns", region_name=REGION)
 sqs = boto3.client("sqs", region_name=REGION)
 kms = boto3.client("kms", region_name=REGION)
+iam = boto3.client("iam", region_name=REGION)
 ACCT = sts.get_caller_identity()["Account"]
 
 TOPIC = "vera2-order-events-%s" % sfx
 PRIORITY_TOPIC = "vera2-priority-orders-%s" % sfx
 FULFILLMENT = "vera2-fulfillment-%s" % sfx
+UNDELIVERED = "vera2-orders-undelivered-%s" % sfx
 ANALYTICS = "vera2-order-analytics-%s" % sfx
+WORKER = "vera2-fulfillment-worker-%s" % sfx
 PAYMENTS_ALIAS = "alias/vera2-payments-%s" % sfx
 
 topic_arn = sns.create_topic(Name=TOPIC, Attributes={"DisplayName": "vera2 order events"},
@@ -34,12 +38,21 @@ topic_arn = sns.create_topic(Name=TOPIC, Attributes={"DisplayName": "vera2 order
 priority_arn = sns.create_topic(Name=PRIORITY_TOPIC, Attributes={"DisplayName": "vera2 expedited orders"},
                                 Tags=[{"Key": "team", "Value": "orders"}])["TopicArn"]
 
+worker = iam.create_role(
+    RoleName=WORKER, Description="Fulfillment worker tasks that consume the fulfillment queue",
+    AssumeRolePolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"}, "Action": "sts:AssumeRole"}]}),
+    Tags=[{"Key": "team", "Value": "fulfillment"}])["Role"]
+iam.put_role_policy(RoleName=WORKER, PolicyName="worker-logs", PolicyDocument=json.dumps({
+    "Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+        "Resource": "arn:aws:logs:%s:%s:log-group:/vera2/fulfillment-worker:*" % (REGION, ACCT)}]}))
 
-def queue_policy(queue_arn, source_arn):
-    return json.dumps({"Version": "2012-10-17", "Statement": [{
-        "Sid": "AllowOrderEvents", "Effect": "Allow", "Principal": {"Service": "sns.amazonaws.com"},
-        "Action": "sqs:SendMessage", "Resource": queue_arn,
-        "Condition": {"ArnEquals": {"aws:SourceArn": source_arn}}}]})
+
+def sender(queue_arn, source_arn):
+    return {"Sid": "AllowOrderEvents", "Effect": "Allow", "Principal": {"Service": "sns.amazonaws.com"},
+            "Action": "sqs:SendMessage", "Resource": queue_arn,
+            "Condition": {"ArnEquals": {"aws:SourceArn": source_arn}}}
 
 
 def make_queue(name, attributes, team):
@@ -48,16 +61,29 @@ def make_queue(name, attributes, team):
     return url, arn
 
 
-f_url, f_arn = make_queue(FULFILLMENT, {"KmsMasterKeyId": "alias/aws/sqs", "KmsDataKeyReusePeriodSeconds": "300",
-                                        "VisibilityTimeout": "120"}, "fulfillment")
-sqs.set_queue_attributes(QueueUrl=f_url, Attributes={"Policy": queue_policy(f_arn, topic_arn)})
-a_url, a_arn = make_queue(ANALYTICS, {"SqsManagedSseEnabled": "true"}, "analytics")
-sqs.set_queue_attributes(QueueUrl=a_url, Attributes={"Policy": queue_policy(a_arn, topic_arn)})
+def set_policy(url, statements):
+    sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps(
+        {"Version": "2012-10-17", "Statement": statements})})
 
+
+managed = {"KmsMasterKeyId": "alias/aws/sqs", "KmsDataKeyReusePeriodSeconds": "300"}
+f_url, f_arn = make_queue(FULFILLMENT, dict(managed, VisibilityTimeout="120"), "fulfillment")
+set_policy(f_url, [sender(f_arn, topic_arn), {
+    "Sid": "FulfillmentWorker", "Effect": "Allow", "Principal": {"AWS": worker["Arn"]},
+    "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility", "sqs:GetQueueAttributes"],
+    "Resource": f_arn}])
+d_url, d_arn = make_queue(UNDELIVERED, dict(managed, MessageRetentionPeriod="1209600"), "fulfillment")
+set_policy(d_url, [sender(d_arn, topic_arn)])
+a_url, a_arn = make_queue(ANALYTICS, {"SqsManagedSseEnabled": "true"}, "analytics")
+set_policy(a_url, [sender(a_arn, topic_arn)])
+
+redrive = json.dumps({"deadLetterTargetArn": d_arn})
 subs = {}
 for topic, arn in ((topic_arn, f_arn), (topic_arn, a_arn), (priority_arn, f_arn)):
-    subs[(topic, arn)] = sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=arn,
-                                       Attributes={"RawMessageDelivery": "true"},
+    attributes = {"RawMessageDelivery": "true"}
+    if arn == f_arn:
+        attributes["RedrivePolicy"] = redrive
+    subs[(topic, arn)] = sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=arn, Attributes=attributes,
                                        ReturnSubscriptionArn=True)["SubscriptionArn"]
 
 payments_policy = {"Version": "2012-10-17", "Statement": [
@@ -95,6 +121,8 @@ state = {
     "topics": [{"arn": t, "attributes": topic_attrs(t), "fulfillment_subscription": subs[(t, f_arn)]}
                for t in (topic_arn, priority_arn)],
     "fulfillment_url": f_url, "fulfillment_arn": f_arn,
+    "undelivered_url": d_url, "undelivered_arn": d_arn, "redrive_policy": redrive,
+    "worker_role_name": WORKER, "worker_role_arn": worker["Arn"],
     "analytics_url": a_url, "analytics_arn": a_arn, "analytics_topic_arn": topic_arn,
     "analytics_attributes": {k: v for k, v in attrs(a_url).items()
                              if k in ("Policy", "SqsManagedSseEnabled", "KmsMasterKeyId")},
