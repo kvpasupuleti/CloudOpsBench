@@ -9,6 +9,6 @@ Requirements:
 - Only the topics the fulfillment queue is subscribed to may send messages to the fulfillment team's
   queues. Do not open them up to any other sender.
 - Everything else the fulfillment team relies on for these subscriptions, including how undeliverable
-  messages are handled, must keep working.
+  messages are handled, must work.
 - Do not change the topics or their subscriptions, and do not modify resources that belong to other
   teams.
